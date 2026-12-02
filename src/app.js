@@ -275,22 +275,103 @@ let state = (() => {
 let cacheInformes = [];
 let cacheAgenda = [];
 
-function save() {
+const IDB_NAME = 'ivt_hys_db_v1';
+const IDB_STORE = 'estados';
+
+function abrirIDB() {
+  return new Promise((res, rej) => {
+    if (!window.indexedDB) return rej(new Error('IndexedDB no disponible'));
+    const req = indexedDB.open(IDB_NAME, 1);
+    req.onupgradeneeded = () => {
+      if (!req.result.objectStoreNames.contains(IDB_STORE)) {
+        req.result.createObjectStore(IDB_STORE);
+      }
+    };
+    req.onsuccess = () => res(req.result);
+    req.onerror = () => rej(req.error);
+  });
+}
+
+async function idbPutState(obj) {
   try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+    const db = await abrirIDB();
+    await new Promise((res, rej) => {
+      const tx = db.transaction(IDB_STORE, 'readwrite');
+      tx.objectStore(IDB_STORE).put(obj, 'current_state');
+      tx.oncomplete = res;
+      tx.onerror = () => rej(tx.error);
+    });
+    db.close();
+  } catch (_) {}
+}
+
+async function idbGetState() {
+  try {
+    const db = await abrirIDB();
+    const res = await new Promise((resolve, reject) => {
+      const tx = db.transaction(IDB_STORE, 'readonly');
+      const req = tx.objectStore(IDB_STORE).get('current_state');
+      req.onsuccess = () => resolve(req.result || null);
+      req.onerror = () => reject(req.error);
+    });
+    db.close();
+    return res;
+  } catch (_) { return null; }
+}
+
+async function idbClearState() {
+  try {
+    const db = await abrirIDB();
+    await new Promise((res, rej) => {
+      const tx = db.transaction(IDB_STORE, 'readwrite');
+      tx.objectStore(IDB_STORE).delete('current_state');
+      tx.oncomplete = res;
+      tx.onerror = () => rej(tx.error);
+    });
+    db.close();
+  } catch (_) {}
+}
+
+function buildSlimState(srcObj) {
+  const slim = JSON.parse(JSON.stringify(srcObj));
+  slim.caratula.coverPhoto = '';
+  slim.caratula.firmaImg = '';
+  slim.hallazgos = (slim.hallazgos || []).map(h => ({ ...h, photos: (h.photos || []).map(p => ({ ...p, dataUrl: '' })) }));
+  (slim.anexos?.evac?.salidas || []).forEach(x => { x.fotoDataUrl = ''; });
+  (slim.anexos?.evac?.elementos || []).forEach(x => { x.fotoDataUrl = ''; });
+  (slim.anexos?.fuego?.extintores || []).forEach(x => { x.fotoDataUrl = ''; });
+  (slim.anexos?.fuego?.hidrantes || []).forEach(x => { x.fotoDataUrl = ''; });
+  return slim;
+}
+
+function save() {
+  // 1. Guardar copia íntegra (incluidas todas las fotos) en IndexedDB (sin límite de 5 MB)
+  idbPutState(state);
+  // 2. Guardar respaldo rápido en localStorage (si supera 2.5 MB, guarda estructura liviana sin perder fotos de IndexedDB)
+  try {
+    const json = JSON.stringify(state);
+    if (json.length < 2500000) {
+      localStorage.setItem(STORAGE_KEY, json);
+    } else {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(buildSlimState(state)));
+    }
   } catch (e) {
-    // Si supera cuota local por fotos grandes, persistimos la estructura sin dataUrls
     try {
-      const slim = JSON.parse(JSON.stringify(state));
-      slim.caratula.coverPhoto = '';
-      slim.caratula.firmaImg = '';
-      slim.hallazgos = slim.hallazgos.map(h => ({ ...h, photos: (h.photos || []).map(p => ({ ...p, dataUrl: '' })) }));
-      (slim.anexos?.evac?.salidas || []).forEach(x => { x.fotoDataUrl = ''; });
-      (slim.anexos?.evac?.elementos || []).forEach(x => { x.fotoDataUrl = ''; });
-      (slim.anexos?.fuego?.extintores || []).forEach(x => { x.fotoDataUrl = ''; });
-      (slim.anexos?.fuego?.hidrantes || []).forEach(x => { x.fotoDataUrl = ''; });
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(slim));
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(buildSlimState(state)));
     } catch (_) {}
+  }
+}
+
+async function restaurarFotosDesdeIndexedDB() {
+  const rawLS = localStorage.getItem(STORAGE_KEY) || '';
+  const lsTruncado = rawLS.includes('"dataUrl":""') || rawLS.includes('"fotoDataUrl":""') || !rawLS;
+  if (!lsTruncado) return;
+  const idbObj = await idbGetState();
+  if (!idbObj) return;
+  const full = normalizarEstadoCargado(idbObj);
+  if (full.idVisita === state.idVisita || (!rawLS && full.caratula?.denominacion)) {
+    state = full;
+    hidratarTodo();
   }
 }
 
@@ -1140,9 +1221,20 @@ function limpiarImgUnica(key) {
   renderPrevUnica(key);
   save();
 }
+function resolverSrcFoto(p) {
+  if (!p) return '';
+  const d = typeof p === 'string' ? p : p.dataUrl;
+  if (d && /^data:image\/(jpeg|jpg|png|webp|gif|bmp);base64,/i.test(d)) return d;
+  const did = typeof p === 'object' ? p.driveFileId : '';
+  if (did) return `https://drive.google.com/thumbnail?id=${encodeURIComponent(did)}&sz=w1000`;
+  return '';
+}
+
 function renderPrevUnica(key) {
   const el = document.getElementById('prev-' + key);
-  if (el) el.innerHTML = state.caratula[key] ? `<img src="${state.caratula[key]}" style="max-height:74px; border:1px solid #cbd5e1; border-radius:3px;">` : '';
+  if (!el) return;
+  const src = resolverSrcFoto({ dataUrl: state.caratula[key], driveFileId: state.caratula[key + 'DriveId'] });
+  el.innerHTML = src ? `<img src="${src}" style="max-height:74px; border:1px solid #cbd5e1; border-radius:3px;">` : '';
 }
 
 // SECTORES DEL ESTABLECIMIENTO (PASO 2)
@@ -1240,21 +1332,25 @@ function fileToBase64(file) {
     r.readAsDataURL(file);
   });
 }
-function prepararImagen(dataUrl, maxDim = 1500) {
-  return new Promise(res => {
+function prepararImagen(dataUrl, maxDim = 1024, quality = 0.74) {
+  return new Promise((res, rej) => {
     const img = new Image();
     img.onload = () => {
-      let w = img.width, h = img.height;
-      if (w > maxDim || h > maxDim) {
-        if (w > h) { h = Math.round(h * maxDim / w); w = maxDim; }
-        else { w = Math.round(w * maxDim / h); h = maxDim; }
+      try {
+        let w = img.width || 1, h = img.height || 1;
+        if (w > maxDim || h > maxDim) {
+          if (w > h) { h = Math.round(h * maxDim / w); w = maxDim; }
+          else { w = Math.round(w * maxDim / h); h = maxDim; }
+        }
+        const c = document.createElement('canvas');
+        c.width = w; c.height = h;
+        c.getContext('2d').drawImage(img, 0, 0, w, h);
+        res(c.toDataURL('image/jpeg', quality));
+      } catch (e) {
+        rej(new Error('No se pudo comprimir la imagen'));
       }
-      const c = document.createElement('canvas');
-      c.width = w; c.height = h;
-      c.getContext('2d').drawImage(img, 0, 0, w, h);
-      res(c.toDataURL('image/jpeg', 0.85));
     };
-    img.onerror = () => res(dataUrl);
+    img.onerror = () => rej(new Error('Formato de imagen no compatible con este navegador (si es .HEIC de iPhone, convertila a JPG/PNG o activá "Más compatible" en Cámara).'));
     img.src = dataUrl;
   });
 }
@@ -1376,16 +1472,24 @@ async function subirFotosFlujo(ev, usarIA = true) {
   cerrarAviso();
 
   const photos = [];
+  const erroresImg = [];
   for (const f of files) {
     stTxt.innerText = 'Optimizando ' + f.name + '...';
     try {
       const raw = await fileToBase64(f);
       photos.push({ dataUrl: await prepararImagen(raw), driveFileId: '', url: '' });
     } catch (e) {
-      avisar('No se pudo leer "' + esc(f.name) + '". Probá con una foto JPG/PNG.', 'err');
+      erroresImg.push(`${f.name}: ${e?.message || 'formato inválido'}`);
     }
   }
-  if (!photos.length) { stLine.style.display = 'none'; return; }
+  if (!photos.length) {
+    stLine.style.display = 'none';
+    avisar(erroresImg.length ? esc(erroresImg.join(' · ')) : 'No se pudieron procesar las imágenes seleccionadas.', 'err');
+    return;
+  }
+  if (erroresImg.length) {
+    avisar('Algunas fotos no se pudieron cargar: ' + esc(erroresImg.join(' · ')), 'err');
+  }
 
   if (!usarIA) {
     state.hallazgos.push({
@@ -1519,10 +1623,16 @@ function agregarHallazgoManual() {
 async function agregarFotoAHallazgo(idx, ev) {
   const files = Array.from(ev.target.files || []);
   ev.target.value = '';
+  const errs = [];
   for (const f of files) {
-    const raw = await fileToBase64(f);
-    state.hallazgos[idx].photos.push({ dataUrl: await prepararImagen(raw), driveFileId: '', url: '' });
+    try {
+      const raw = await fileToBase64(f);
+      state.hallazgos[idx].photos.push({ dataUrl: await prepararImagen(raw), driveFileId: '', url: '' });
+    } catch (e) {
+      errs.push(`${f.name}: ${e?.message || 'formato inválido'}`);
+    }
   }
+  if (errs.length) avisar(esc(errs.join(' · ')), 'err');
   renderHallazgos();
   save();
 }
@@ -1634,12 +1744,17 @@ function renderHallazgos() {
             <div style="font-size:11px; font-weight:700; color:var(--navy); text-transform:uppercase;">Fotografías (${fotos.length})</div>
             ${fotos.length === 0
               ? '<div style="font-size:11.5px; color:var(--muted); text-align:center; padding:18px 8px; border:1px dashed #cbd5e1; background:#fff;">Sin foto vinculante</div>'
-              : fotos.map((p, pi) => `
+              : fotos.map((p, pi) => {
+                  const src = resolverSrcFoto(p);
+                  return `
                 <div class="photo-thumb-item">
-                  <img src="${p.dataUrl || ''}" alt="Foto ${pi + 1}">
+                  ${src
+                    ? `<img src="${src}" alt="Foto ${pi + 1}">`
+                    : `<div style="padding:18px 8px; font-size:11px; color:#fca5a5; text-align:center; background:#1e293b;">Imagen no disponible localmente.<br>Subila de nuevo o reabrí desde Informes Guardados.</div>`}
                   <button class="photo-del-btn edit-only" onclick="quitarFotoHallazgo(${i}, ${pi})">×</button>
                 </div>
-              `).join('')}
+              `;
+                }).join('')}
             <button type="button" class="btn btn-white btn-sm edit-only" style="justify-content:center;" onclick="document.getElementById('hfoto-${i}').click()">+ Agregar foto</button>
             <input type="file" id="hfoto-${i}" multiple accept="image/*" style="position:fixed; left:-9999px; width:1px; height:1px; opacity:0;" onchange="agregarFotoAHallazgo(${i}, event)">
           </div>
@@ -2136,9 +2251,10 @@ function quitarFotoAnexo(tipo, idx) {
 
 function renderCeldaFotoAnexo(tipo, idx, item) {
   const inputId = `anx-f-${tipo}-${idx}`;
-  const thumb = item.fotoDataUrl
+  const src = resolverSrcFoto({ dataUrl: item.fotoDataUrl, driveFileId: item.fotoDriveId });
+  const thumb = src
     ? `<div style="display:flex; align-items:center; gap:5px; justify-content:center;">
-         <img src="${item.fotoDataUrl}" alt="Foto" style="width:40px; height:30px; object-fit:cover; border:1px solid #cbd5e1; border-radius:3px;">
+         <img src="${src}" alt="Foto" style="width:40px; height:30px; object-fit:cover; border:1px solid #cbd5e1; border-radius:3px;">
          <button type="button" class="btn btn-white btn-sm edit-only" style="padding:2px 6px;" title="Cambiar foto" onclick="document.getElementById('${inputId}').click()">↻</button>
          <button type="button" class="btn btn-danger-outline btn-sm edit-only" style="padding:2px 6px;" title="Quitar foto" onclick="quitarFotoAnexo('${tipo}', ${idx})">×</button>
        </div>`
@@ -2484,6 +2600,7 @@ function nuevoInforme() {
   if (!confirm('¿Iniciar un informe nuevo completamente en blanco?')) return;
   state = crearEstadoVacio();
   localStorage.removeItem(STORAGE_KEY);
+  idbClearState();
   hidratarTodo();
   verVista('wizard');
   avisar('Informe nuevo iniciado desde cero.', 'info');
@@ -2534,7 +2651,7 @@ function renderPreview() {
             <tr><td class="pdf-lbl">Fecha de visita</td><td>${esc(fechaHoraTxt)}</td></tr>
           </tbody>
         </table>
-        ${c.coverPhoto ? `<img class="cover-photo" src="${c.coverPhoto}" alt="Establecimiento">` : ''}
+        ${(() => { const cs = resolverSrcFoto({ dataUrl: c.coverPhoto, driveFileId: c.coverPhotoDriveId }); return cs ? `<img class="cover-photo" src="${cs}" alt="Establecimiento">` : ''; })()}
       </div>
       ${footerHtml(pageNum++)}
     </article>
@@ -2629,9 +2746,12 @@ function renderPreview() {
           <td style="width:28mm;">${esc(h.responsable)}</td>
           <td style="width:22mm;text-align:center;">${esc(h.plazo)}${h.fechaVencimiento ? `<div style="font-size:7.5pt;color:#4b5563;">(${fmtFechaAR(h.fechaVencimiento)})</div>` : ''}</td>
           <td style="width:54mm;text-align:center;">
-            ${!(h.photos || []).length
-              ? '<span style="color:#4b5563;">Sin foto vinculante</span>'
-              : `<div class="pdf-finding-photos">${h.photos.map(p => `<img src="${p.dataUrl || ''}" alt="Hallazgo">`).join('')}<div class="pdf-photo-caption">${esc(h.ubicacion)}</div></div>`}
+            ${(() => {
+              const srcs = (h.photos || []).map(p => resolverSrcFoto(p)).filter(Boolean);
+              return !srcs.length
+                ? '<span style="color:#4b5563;">Sin foto vinculante</span>'
+                : `<div class="pdf-finding-photos">${srcs.map(s => `<img src="${s}" alt="Hallazgo">`).join('')}<div class="pdf-photo-caption">${esc(h.ubicacion)}</div></div>`;
+            })()}
           </td>
         </tr>
       `).join('');
@@ -2690,9 +2810,12 @@ function renderPreview() {
   `);
 
   // ANEXOS OPCIONALES (SOLO SI COMPLETADOS)
-  const pdfFotoCell = (x) => x.fotoDataUrl
-    ? `<img src="${x.fotoDataUrl}" alt="Foto" style="max-width:24mm; max-height:16mm; object-fit:cover; border:1px solid #cbd5e1; display:block; margin:0 auto;">`
-    : esc(x.foto || '-');
+  const pdfFotoCell = (x) => {
+    const src = resolverSrcFoto({ dataUrl: x.fotoDataUrl, driveFileId: x.fotoDriveId });
+    return src
+      ? `<img src="${src}" alt="Foto" style="max-width:24mm; max-height:16mm; object-fit:cover; border:1px solid #cbd5e1; display:block; margin:0 auto;">`
+      : esc(x.foto || '-');
+  };
 
   if (state.anexos.evacEstado === 'Completado') {
     const ev = state.anexos.evac;
@@ -2747,4 +2870,5 @@ function imprimirPDF() {
 
 // INIT
 hidratarTodo();
+restaurarFotosDesdeIndexedDB();
 cargarPadronIapser(false);
